@@ -30,10 +30,10 @@ local EVENTS = {
 }
 
 local BLOCK_EVENTS = {
-  "terminal.program_status_changed",
   "terminal.program_status_removed",
   "terminal.pwd_changed",
   "terminal.process_changed",
+  "terminal.child_exited",
 }
 
 local WAIT = 0.15
@@ -46,10 +46,23 @@ end
 -- The burst so far: whether sessions, tabs or layouts changed, the blocks
 -- that did, and whether one no event names did.
 local pending, layout, blocks, any = false, false, {}, false
+local expedited = false
+
+local function flush()
+  if not (any or layout or next(blocks)) then return end
+  local line = "all"
+  if not any then
+    local words = { layout and "changed" or "blocks" }
+    for id in pairs(blocks) do words[#words + 1] = id end
+    line = table.concat(words, " ")
+  end
+  layout, blocks, any = false, {}, false
+  say(line)
+end
 
 -- The layout changed, or (in a block's event) BLOCK did; without its block,
 -- the event could be about any.
-local function changed(block, event)
+local function changed(block, event, blocked)
   if block then
     blocks[block] = true
   elseif event then
@@ -57,23 +70,27 @@ local function changed(block, event)
   else
     layout = true
   end
-  if pending then return end
-  pending = true
-  rex.after(WAIT, function()
-    local line = "all"
-    if not any then
-      local words = { layout and "changed" or "blocks" }
-      for id in pairs(blocks) do words[#words + 1] = id end
-      line = table.concat(words, " ")
-    end
-    pending, layout, blocks, any = false, false, {}, false
-    say(line)
-  end)
+  -- A user waiting for a permission prompt shouldn't wait out the debounce.
+  -- Only one early flush per burst, even for an agent spamming blocked reports.
+  if blocked and not expedited then
+    expedited = true
+    flush()
+  end
+  if not pending then
+    pending = true
+    rex.after(WAIT, function()
+      pending, expedited = false, false
+      flush()
+    end)
+  end
 end
 
 for _, name in ipairs(EVENTS) do
   rex.on(name, function() changed() end)
 end
+rex.on("terminal.program_status_changed", function(_, event)
+  changed(event and event.block_id, true, event and event.record and event.record.state == "blocked")
+end)
 for _, name in ipairs(BLOCK_EVENTS) do
   rex.on(name, function(_, event)
     changed(type(event) == "table" and event.block_id or nil, true)

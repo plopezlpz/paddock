@@ -55,7 +55,7 @@ pub fn parse(text: &str) -> Snapshot {
         if name == SESSION {
             continue;
         }
-        let mut session = Session { id: id.to_string(), name: name.to_string(), host: String::new(), away: false, windows: Vec::new() };
+        let mut session = Session { id: id.to_string(), name: name.to_string(), host: String::new(), away: false, cached: false, windows: Vec::new() };
         // Each mark is a window: the same one can be linked at two indexes.
         for window in windows {
             let mut panes = window.split(PANE_MARK);

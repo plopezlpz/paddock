@@ -6,6 +6,13 @@ Notable changes to paddock, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-05
+
+- Rex: open the picker in terminals that set only `REX_BLOCK`, using the block's current session and tab. Inside tmux, bare `paddock` still uses tmux.
+- Rex: set `home_session` to open the local picker from a remote tab. Remote session names can appear as read-only cached rows while their server connects. Permission prompts get one early refresh per event burst.
+- The footer keeps `^h back` visible in Type mode and explains `^f` when space permits. A selected search result can show the inactive pane whose folder or branch matched, without changing where Enter goes. Rex's cross-session permission error wraps in the picker.
+- Rex agent cards use the reported task title and progress when available. An explicit pane label still wins. A late event listener now catches up on changes made since the initial snapshot.
+
 ## [0.11.1] - 2026-11-22
 
 ### Added
@@ -301,7 +308,8 @@ First release: a fast tmux popup for jumping between sessions, windows and panes
 - Prebuilt binaries for macOS and Linux, arm64 and x86_64. With TPM, the first key press offers the download (checksum verified), so no Rust is needed. Also installs with Homebrew or `cargo install --git`, with `run-shell 'paddock init'` binding the keys, or from a clone. The plugin binds only a binary of its own version.
 - Requires tmux 3.8 or later.
 
-[Unreleased]: https://github.com/plopezlpz/paddock/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/plopezlpz/paddock/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/plopezlpz/paddock/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/plopezlpz/paddock/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/plopezlpz/paddock/compare/v0.10.6...v0.11.0
 [0.10.6]: https://github.com/plopezlpz/paddock/compare/v0.10.5...v0.10.6

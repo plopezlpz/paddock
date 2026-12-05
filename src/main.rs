@@ -233,7 +233,7 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let plugin = env::var("PADDOCK_PLUGIN_VERSION").ok().filter(|v| !v.is_empty());
     let result = command(&args, plugin.as_deref(), env!("CARGO_PKG_VERSION")).and_then(|cmd| match cmd {
-        Cmd::Run(tab) => run(tab, Server::detect()),
+        Cmd::Run(tab) => run(tab, Server::detect(|k| env::var(k).is_ok_and(|v| !v.is_empty()))),
         Cmd::Rex(opts) => run(opts.tab, Server::Rex(opts)),
         Cmd::Init => init(),
         Cmd::InitRex => init_rex(),
@@ -381,9 +381,12 @@ enum Server {
 
 impl Server {
     /// Rex when run in a Rex terminal outside tmux, else tmux.
-    fn detect() -> Server {
-        let set = |k: &str| env::var(k).is_ok_and(|v| !v.is_empty());
-        if !set("TMUX") && set("REX_SESSION") { Server::Rex(backend::rex::Opts::default()) } else { Server::Tmux }
+    fn detect(set: impl Fn(&str) -> bool) -> Server {
+        if set("TMUX") || !(set("REX_BLOCK") || set("REX_SESSION")) {
+            Server::Tmux
+        } else {
+            Server::Rex(backend::rex::Opts::default())
+        }
     }
 }
 
@@ -749,6 +752,16 @@ mod tests {
     use backend::Caps;
     use model::Snapshot;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn bare_paddock_prefers_the_inner_tmux() {
+        let server = |vars: &[&str]| Server::detect(|k| vars.contains(&k));
+        assert!(matches!(server(&["TMUX", "REX_BLOCK", "REX_SESSION"]), Server::Tmux));
+        assert!(matches!(server(&["TMUX", "REX_BLOCK"]), Server::Tmux));
+        assert!(matches!(server(&[]), Server::Tmux));
+        assert!(matches!(server(&["REX_BLOCK"]), Server::Rex(_)));
+        assert!(matches!(server(&["REX_SESSION"]), Server::Rex(_)));
+    }
 
     #[test]
     fn parses_commands() {

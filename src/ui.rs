@@ -172,17 +172,25 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut View, preview: &Preview<'_>, t:
         .title(Line::from(tally).right_aligned());
     // A server's trouble stays, under whatever is said meanwhile.
     let trouble = app.trouble.clone().map(Status::Failed);
-    if let Some(status) = app.status.as_ref().or(trouble.as_ref()) {
+    // A Rex refusal can include recovery instructions on a second line.
+    // Keep the list, filter and Enter target intact; give the remedy room.
+    let recovery = match &app.status {
+        Some(Status::Failed(msg)) if app.caps.rex && msg.contains('\n') => Some(Paragraph::new(msg.as_str()).style(t.state(State::Asking)).wrap(Wrap { trim: true })),
+        _ => None,
+    };
+    if (recovery.is_none() || area.height <= 6) && let Some(status) = app.status.as_ref().or(trouble.as_ref()) {
         frame = frame.title_bottom(status_line(status, area.width.saturating_sub(4) as usize, t));
     }
     let inner = frame.inner(area);
     f.render_widget(frame, area);
 
     // A blank line under the input sets it apart from the list.
-    let [input, _, body, footer] =
-        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+    let notice = recovery.as_ref().map_or(0, |p| p.line_count(inner.width.saturating_sub(2)).min(inner.height.saturating_sub(4) as usize) as u16);
+    let [input, _, body, message, footer] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Fill(1), Constraint::Length(notice), Constraint::Length(1)]).areas(inner);
     let pad = |r: Rect| Rect { x: r.x + 1, width: r.width.saturating_sub(2), ..r };
 
+    if let Some(p) = recovery { f.render_widget(p, pad(message)); }
     draw_input(f, app, app.compact, pad(input), t);
 
     let beside = body.width >= PREVIEW_FROM;
@@ -300,7 +308,9 @@ fn draw_input(f: &mut Frame, app: &App, compact: bool, area: Rect, t: &Theme) {
 /// the rest doesn't fit, the least needed go (the list's menu, always
 /// shown, has them all).
 fn draw_footer(f: &mut Frame, app: &App, view: &mut View, words: bool, area: Rect, t: &Theme) {
-    let (hints, last) = app.hints();
+    let (mut hints, last) = app.hints();
+    // Esc and Ctrl-C go to the pinned pane: keep its real exit key visible.
+    let words = words && !matches!(app.mode, Mode::Type(_));
     let text = |h: &Hint| if words { h.label.clone() } else { format!("{} {}", h.key, h.label) };
     let room = (area.width as usize).saturating_sub(text(&last).width() + GAP.len());
     // Columns the SHOWN hints take.
@@ -319,6 +329,12 @@ fn draw_footer(f: &mut Frame, app: &App, view: &mut View, words: bool, area: Rec
                 shown[i] = false;
             }
         }
+    }
+    // Spend spare columns on the explanation, never drop another control for it.
+    if !words && total(&shown) + " needing you".len() <= room
+        && let Some(next) = hints.iter_mut().find(|h| h.command == Command::Next)
+    {
+        next.label.push_str(" needing you");
     }
     let style = |h: &Hint| -> Vec<Span<'static>> {
         if words {
@@ -373,13 +389,14 @@ fn row_lines(row: &Row, selected: bool, compact: bool, width: u16, filter: Optio
     let marked = |text: String, style: Style| hl(text, style, filter, t);
     let tree = |s: &str| Span::styled(s.to_string(), t.muted());
     match &row.kind {
-        RowKind::Session { name, host, away, windows, current } => {
+        RowKind::Session { name, host, away, cached, windows, current } => {
             let mut line = vec![mark, Span::raw(" ")];
             let room = width.saturating_sub(cols(&line) + usize::from(*current));
             // Where it is, and that its server is failing (the status line
             // says why): the row is then the last it said.
             let at = if host.is_empty() { String::new() } else { format!("  @{host}") };
             let failing = match (away, host.is_empty()) {
+                _ if *cached => " · cached",
                 (false, _) => "",
                 (true, true) => "  not answering",
                 (true, false) => " · away",
@@ -389,7 +406,7 @@ fn row_lines(row: &Row, selected: bool, compact: bool, width: u16, filter: Optio
             let n = if *windows == 1 { format!("1 {win}") } else { format!("{windows} {win}s") };
             // A long name drops the count first, then cuts the host down to
             // what leaves the name half the line.
-            let count = if compact || name.width() + at.width() + failing.width() + n.width() + 2 > room { String::new() } else { format!("  {n}") };
+            let count = if compact || *cached || name.width() + at.width() + failing.width() + n.width() + 2 > room { String::new() } else { format!("  {n}") };
             let at_room = at.width().min(room.saturating_sub(failing.width() + name.width().min(room / 2)));
             let at = if at_room < at.width().min(5) { String::new() } else { fit(&at, at_room) };
             line.extend(marked(fit(name, room.saturating_sub(at.width() + failing.width() + count.width())), main(Style::new())));
@@ -407,15 +424,26 @@ fn row_lines(row: &Row, selected: bool, compact: bool, width: u16, filter: Optio
             if !count.is_empty() {
                 line.push(Span::styled(count, t.muted()));
             }
+            if *cached {
+                // Keep the selection bar and match underlines, but don't paint
+                // unconfirmed names as active targets (or the label as an error).
+                for span in &mut line[1..] {
+                    span.style = t.muted().add_modifier(span.style.add_modifier & Modifier::UNDERLINED);
+                }
+            }
             (vec![Line::from(line)], None)
         }
-        RowKind::Window { index, name, path, panes, state, active, last, expanded } => {
+        RowKind::Window { index, name, path, evidence, panes, state, active, last, expanded } => {
+            let detail_at = |width| match evidence.as_deref().filter(|_| selected) {
+                Some(reason) => fit(reason, width),
+                None => window_detail(path, *panes, width),
+            };
             let mut first = window_head(mark.clone(), index, *state, *active, *last, t);
             let indent = cols(&first);
             // The name gets what the toggle and the folder leave; when both
             // are long, the folder keeps half (compact, it has its own line).
             let room = width.saturating_sub(indent + if expanded.is_some() { 2 } else { 0 });
-            let detail = if compact { 0 } else { Some(window_detail(path, *panes, usize::MAX).width()).filter(|w| *w > 0).map_or(0, |w| w + 2) };
+            let detail = if compact { 0 } else { Some(detail_at(usize::MAX).width()).filter(|w| *w > 0).map_or(0, |w| w + 2) };
             let name_room = name.width().min(room.saturating_sub(detail).max(if compact { room } else { room / 2 }));
             first.extend(marked(fit(name, name_room), main(Style::new())));
             let toggle = expanded.map(|open| {
@@ -424,7 +452,7 @@ fn row_lines(row: &Row, selected: bool, compact: bool, width: u16, filter: Optio
                 at as u16
             });
             if !compact {
-                let detail = window_detail(path, *panes, width.saturating_sub(cols(&first) + 2));
+                let detail = detail_at(width.saturating_sub(cols(&first) + 2));
                 if !detail.is_empty() {
                     first.extend(marked(format!("  {detail}"), t.muted()));
                 }
@@ -433,10 +461,10 @@ fn row_lines(row: &Row, selected: bool, compact: bool, width: u16, filter: Optio
             // Compact: the folder under the name.
             let mut second = vec![mark, tree(if *last { "    " } else { " │  " })];
             second.push(Span::raw(" ".repeat(indent.saturating_sub(cols(&second)))));
-            second.extend(marked(window_detail(path, *panes, width.saturating_sub(indent)), t.muted()));
+            second.extend(marked(detail_at(width.saturating_sub(indent)), t.muted()));
             (vec![Line::from(first), Line::from(second)], toggle)
         }
-        RowKind::Pane { index, command, state, last, parent_last } => {
+        RowKind::Pane { index, command, evidence, state, last, parent_last } => {
             let mut line = vec![
                 mark,
                 tree(if *parent_last { "    " } else { " │  " }),
@@ -446,6 +474,9 @@ fn row_lines(row: &Row, selected: bool, compact: bool, width: u16, filter: Optio
                 Span::raw(" "),
             ];
             line.extend(marked(command.clone(), main(Style::new())));
+            if selected && let Some(detail) = evidence {
+                line.extend(marked(fit(&format!("  matched: {detail}"), width.saturating_sub(cols(&line))), t.muted()));
+            }
             (vec![Line::from(line)], None)
         }
         RowKind::Agent(card) => (card_lines(card, mark, width, selected, filter, t), None),
@@ -840,9 +871,9 @@ mod tests {
     #[test]
     fn rows_draw_as_many_lines_as_they_are_high() {
         let kinds = [
-            RowKind::Session { name: "s".into(), host: "devbox".into(), away: false, windows: 2, current: true },
-            RowKind::Window { index: "1".into(), name: "w".into(), path: AgentPath::plain("~/a", ""), panes: 2, state: None, active: true, last: false, expanded: Some(false) },
-            RowKind::Pane { index: "0".into(), command: "zsh".into(), state: Some(State::Idle), last: true, parent_last: false },
+            RowKind::Session { name: "s".into(), host: "devbox".into(), away: false, cached: false, windows: 2, current: true },
+            RowKind::Window { index: "1".into(), name: "w".into(), path: AgentPath::plain("~/a", ""), evidence: None, panes: 2, state: None, active: true, last: false, expanded: Some(false) },
+            RowKind::Pane { index: "0".into(), command: "zsh".into(), evidence: None, state: Some(State::Idle), last: true, parent_last: false },
             RowKind::Agent(Card { state: State::Working, stale: false, kind: "claude".into(), title: "t".into(), note: "n".into(), path: crate::paths::AgentPath::plain("~/project", ""), age: "5m".into(), host: String::new(), place: String::new(), diff: String::new() }),
             RowKind::Header { label: "working".into(), count: 1, gap: false },
             RowKind::Header { label: "idle".into(), count: 1, gap: true },
@@ -962,7 +993,7 @@ mod tests {
         for panes in [1, 2, 100] {
             let row = Row {
                 target: None, preview: None, score: None,
-                kind: RowKind::Window { index: "1".into(), name: "work".into(), path: path.clone(), panes,
+                kind: RowKind::Window { index: "1".into(), name: "work".into(), path: path.clone(), evidence: None, panes,
                     state: Some(State::Working), active: true, last: true, expanded: (panes > 1).then_some(false) },
             };
             for compact in [false, true] {
@@ -1082,17 +1113,43 @@ mod tests {
     }
 
     #[test]
+    fn cached_session_text_is_muted_until_live_even_when_selected_or_matched() {
+        let mut filter = Filter::new();
+        filter.set("api");
+        let mut theme = Theme::default();
+        for custom in [false, true] {
+            if custom { theme.set("muted", "#999999"); }
+            let render = |cached, selected| {
+                let kind = RowKind::Session { name: "api".into(), host: "box".into(), away: false, cached, windows: 1, current: false };
+                row_lines(&Row { kind, target: None, preview: None, score: Some(1) }, selected, false, 40, Some(&filter), "tab", &theme).0.remove(0)
+            };
+            for selected in [false, true] {
+                let line = render(true, selected);
+                for span in &line.spans[1..] {
+                    let expected = if span.content == "api" { theme.muted().add_modifier(Modifier::UNDERLINED) } else { theme.muted() };
+                    assert_eq!(span.style, expected, "{span:?}");
+                }
+                assert!(line.to_string().ends_with("api  @box · cached"));
+                let live = render(false, selected);
+                assert_eq!(line.spans[0], live.spans[0]);
+                assert!(live.to_string().ends_with("api  @box  1 tab"));
+                assert_eq!(live.spans.iter().find(|s| s.content == "api").unwrap().style.fg, Some(theme.accent));
+            }
+        }
+    }
+
+    #[test]
     fn long_session_and_window_names_are_fitted_beside_their_details() {
         let t = Theme::default();
         let name = "pablo@pmac: ~/source/dac/core/b2m-dac-core";
         let window = Row {
             target: None, preview: None, score: None,
-            kind: RowKind::Window { index: "1".into(), name: name.into(), path: AgentPath::plain("~/source/dac/core/b2m-dac-core", ""), panes: 2,
+            kind: RowKind::Window { index: "1".into(), name: name.into(), path: AgentPath::plain("~/source/dac/core/b2m-dac-core", ""), evidence: None, panes: 2,
                 state: Some(State::Working), active: true, last: false, expanded: Some(false) },
         };
         let session = Row {
             target: None, preview: None, score: None,
-            kind: RowKind::Session { name: name.into(), host: "devbox".into(), away: false, windows: 3, current: true },
+            kind: RowKind::Session { name: name.into(), host: "devbox".into(), away: false, cached: false, windows: 3, current: true },
         };
         for width in 12..120u16 {
             for compact in [false, true] {
@@ -1107,20 +1164,20 @@ mod tests {
         }
         let first = row_lines(&window, false, false, 80, None, "window", &t).0[0].to_string();
         assert!(first.contains("pablo@pmac: ~/source/dac/core/b2m… ▸  ~/source/dac/core/b2m-… · 2 panes"), "the path keeps half: {first}");
-        let short = Row { kind: RowKind::Window { index: "1".into(), name: "ml".into(), path: AgentPath::plain("~/source/dac/core/b2m-dac-core", ""), panes: 1,
+        let short = Row { kind: RowKind::Window { index: "1".into(), name: "ml".into(), path: AgentPath::plain("~/source/dac/core/b2m-dac-core", ""), evidence: None, panes: 1,
             state: None, active: true, last: true, expanded: None }, ..window };
         assert!(row_lines(&short, false, false, 50, None, "window", &t).0[0].to_string().ends_with("ml  ~/source/dac/core/b2m-dac-core"), "a short name leaves the path its room");
         let first = row_lines(&session, false, false, 40, None, "window", &t).0[0].to_string();
         assert!(first.contains('…') && first.contains("*  @devbox") && !first.contains("windows"), "{first}");
         assert!(row_lines(&session, false, false, 80, None, "window", &t).0[0].to_string().ends_with(&format!("{name}*  @devbox  3 windows")));
         // A server that is failing: its rows are the last it said.
-        let row = |host: &str| Row { target: None, preview: None, score: None, kind: RowKind::Session { name: "api".into(), host: host.into(), away: true, windows: 1, current: false } };
+        let row = |host: &str| Row { target: None, preview: None, score: None, kind: RowKind::Session { name: "api".into(), host: host.into(), away: true, cached: false, windows: 1, current: false } };
         let line = |host: &str| row_lines(&row(host), false, false, 60, None, "window", &t).0;
         assert!(line("devbox")[0].to_string().ends_with("api  @devbox · away  1 window"), "{:?}", line("devbox"));
         assert!(line("")[0].to_string().ends_with("api  not answering  1 window"));
         // Said whole or not at all, whatever the room, and never as a match.
         let long = |host: &str, width: u16| {
-            let kind = RowKind::Session { name: "a-long-session-name-here".into(), host: host.into(), away: true, windows: 1, current: false };
+            let kind = RowKind::Session { name: "a-long-session-name-here".into(), host: host.into(), away: true, cached: false, windows: 1, current: false };
             row_lines(&Row { target: None, preview: None, score: None, kind }, false, false, width, None, "window", &t).0[0].to_string()
         };
         for width in 0..80 {
@@ -1142,6 +1199,32 @@ mod tests {
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         let snap = crate::backend::tmux::fixture(&lines);
         App::new(snap, Tab::Agents, "$1".into(), "@1".into(), String::new(), true, false)
+    }
+
+    #[test]
+    fn type_exit_and_rex_recovery_are_readable_at_phone_width() {
+        let mut app = many_agents();
+        let mut view = View::new();
+        app.set_layout(layout(Size::new(48, 24)));
+        app.run(Command::Type);
+        let lines = screen(&render(&mut app, &mut view, 48, 24, ""));
+        assert!(lines[1].contains("typing to ") && lines[22].contains("^h back"), "{lines:?}");
+        assert!(view.buttons.iter().any(|(rect, cmd)| *cmd == Command::Cancel && rect.width == 7));
+        app.run(Command::Cancel);
+        app.caps.rex = true;
+        app.status = Some(Status::Failed("Session not switched. Enable Remote Control in Rex → Settings → General → Client Info, then press Enter to retry.\nCmd+K is Rex's own picker and doesn't need this permission.".into()));
+        let lines = screen(&render(&mut app, &mut view, 48, 16, ""));
+        let words = lines.iter().map(|l| l.trim_matches(['│', ' '])).collect::<Vec<_>>().join(" ");
+        assert!(words.contains("General → Client Info") && words.contains("to retry.") && words.contains("this permission."), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("task 1")), "the target stays on screen");
+    }
+
+    #[test]
+    fn wide_footer_explains_the_triage_key() {
+        let snap = crate::backend::tmux::fixture(&["$1|s|@1|1|w|1|0|%1|0|1|pi||asking|1|pi|task||||/a", "$1|s|@2|2|v|0|0|%2|0|1|pi||asking|1|pi|other||||/b"]);
+        let mut app = App::new(snap, Tab::Agents, "$1".into(), "@1".into(), String::new(), true, false);
+        let wide = screen(&render(&mut app, &mut View::new(), 200, 16, ""));
+        assert!(wide[14].contains("^f next needing you"), "{wide:?}");
     }
 
     #[test]

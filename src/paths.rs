@@ -47,6 +47,10 @@ impl AgentPath {
         Some((self.label.split('/').next()?, anchor))
     }
 
+    pub fn head_name(&self) -> Option<&str> {
+        self.head.as_ref().map(|h| h.name.as_str())
+    }
+
     /// Search never depends on display truncation.
     pub fn search_text(&self) -> String {
         format!("{} {}", self.label, self.head.as_ref().map_or("", |head| head.name.as_str()))
@@ -394,6 +398,9 @@ mod tests {
         let rows = rows::sessions(&snap, &mut filter, &tree, &mut cache);
         assert_eq!(rows.len(), 3, "session, window and matching inactive pane");
         assert!(matches!(&rows[1].kind, RowKind::Window { path, panes: 2, expanded: Some(true), .. } if path.display(80) == "project (main)"));
+        assert!(matches!(&rows[1].kind, RowKind::Window { evidence: Some(e), .. } if e == "matched pane 1 · feature/inactive-pane"));
+        assert_eq!(rows[1].preview.as_deref(), Some("%1"));
+        assert!(matches!(&rows[2].kind, RowKind::Pane { evidence: Some(e), .. } if e == "feature/inactive-pane"));
         assert!(matches!(&rows[2].target, Some(crate::model::Target::Pane { pane, .. }) if pane == "%2"));
     }
 

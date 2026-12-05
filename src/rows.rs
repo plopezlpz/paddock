@@ -62,11 +62,11 @@ pub enum RowKind {
     /// `current`: the session the client shows.
     /// `host`: the Rex host it lives on, if not paddock's own server.
     /// AWAY: its server is failing, and this is the last it said.
-    Session { name: String, host: String, away: bool, windows: usize, current: bool },
+    Session { name: String, host: String, away: bool, cached: bool, windows: usize, current: bool },
     /// `active`: the session's current window. `expanded`: None for a
     /// single pane (nothing to list), else whether its panes are listed.
-    Window { index: String, name: String, path: AgentPath, panes: usize, state: Option<State>, active: bool, last: bool, expanded: Option<bool> },
-    Pane { index: String, command: String, state: Option<State>, last: bool, parent_last: bool },
+    Window { index: String, name: String, path: AgentPath, evidence: Option<String>, panes: usize, state: Option<State>, active: bool, last: bool, expanded: Option<bool> },
+    Pane { index: String, command: String, evidence: Option<String>, state: Option<State>, last: bool, parent_last: bool },
     Agent(Card),
     /// `gap`: not the first header (wide, a blank line goes above it).
     Header { label: String, count: usize, gap: bool },
@@ -309,7 +309,7 @@ pub fn sessions(snap: &Snapshot, filter: &mut Filter, tree: &Tree, paths: &mut P
             let pane_target = |p: &crate::model::Pane| Target::Pane { session: s.id.clone(), window: w.id.clone(), pane: p.id.clone() };
             // A pane matches with its window's text, so every term (and
             // negation) applies to the whole line.
-            let pane_scores: Vec<Option<u32>> = if filtering && score.is_none() {
+            let pane_matches = if filtering && score.is_none() {
                 w.panes
                     .iter()
                     .map(|p| {
@@ -318,22 +318,33 @@ pub fn sessions(snap: &Snapshot, filter: &mut Filter, tree: &Tree, paths: &mut P
                         if p.label() != p.command {
                             own = format!("{own} {}", p.label());
                         }
-                        if active.is_none_or(|a| a.path != p.path) {
-                            own = format!("{own} {}", path_text(&p.path, &paths.get(&p.path)));
+                        if active.is_some_and(|a| a.path == p.path) {
+                            return (filter.score(&own), None);
                         }
-                        filter.score(&own)
+                        let path = paths.get(&p.path);
+                        let folder = path_text(&p.path, &path);
+                        let score = filter.score(&format!("{own} {folder}"));
+                        // Only explain matches that needed this pane's folder or
+                        // Git metadata, not one already explained by its program.
+                        let evidence = (score.is_some() && filter.score(&own).is_none()).then(|| {
+                            let git = path.search_text();
+                            [path.head_name().unwrap_or(""), p.path.as_str(), &path.full, git.trim()]
+                                .into_iter().find(|field| !field.is_empty() && filter.score(&format!("{own} {field}")).is_some())
+                                .unwrap_or(&folder).to_string()
+                        });
+                        (score, evidence)
                     })
                     .collect()
             } else {
-                vec![None; w.panes.len()]
+                vec![(None, None); w.panes.len()]
             };
             let pane_kept: Vec<bool> = w.panes.iter().map(|p| kept(&pane_target(p))).collect();
-            if filtering && score.is_none() && !kept(&target) && pane_scores.iter().zip(&pane_kept).all(|(s, k)| s.is_none() && !k) {
+            if filtering && score.is_none() && !kept(&target) && pane_matches.iter().zip(&pane_kept).all(|((s, _), k)| s.is_none() && !k) {
                 continue;
             }
             let many = w.panes.len() > 1;
             let open = many && tree.expanded.contains(&target);
-            let explains = pane_scores.iter().zip(&pane_kept).any(|(s, k)| s.is_some() || *k);
+            let explains = pane_matches.iter().zip(&pane_kept).any(|((s, _), k)| s.is_some() || *k);
             let listed = open || (explains && !tree.collapsed.contains(&target));
             let row = Row {
                 target: Some(target),
@@ -341,6 +352,7 @@ pub fn sessions(snap: &Snapshot, filter: &mut Filter, tree: &Tree, paths: &mut P
                     index: w.index.clone(),
                     name: w.name.clone(),
                     path,
+                    evidence: w.panes.iter().zip(&pane_matches).find_map(|(p, (_, e))| e.as_ref().map(|detail| format!("matched pane {} · {detail}", p.index))),
                     panes: w.panes.len(),
                     state: w.state(),
                     active: w.active,
@@ -350,11 +362,11 @@ pub fn sessions(snap: &Snapshot, filter: &mut Filter, tree: &Tree, paths: &mut P
                 preview: active.map(|p| p.id.clone()),
                 // A single pane's match is the window's. (A window can have
                 // none: parse skips a malformed pane.)
-                score: if many { score } else { score.or_else(|| pane_scores.first().copied().flatten()) },
+                score: if many { score } else { score.or_else(|| pane_matches.first().and_then(|(s, _)| *s)) },
             };
             let mut panes = Vec::new();
             if many && listed {
-                for ((p, pscore), keep) in w.panes.iter().zip(pane_scores).zip(pane_kept) {
+                for ((p, (pscore, evidence)), keep) in w.panes.iter().zip(pane_matches).zip(pane_kept) {
                     if !open && pscore.is_none() && !keep {
                         continue;
                     }
@@ -363,6 +375,7 @@ pub fn sessions(snap: &Snapshot, filter: &mut Filter, tree: &Tree, paths: &mut P
                         kind: RowKind::Pane {
                             index: p.index.clone(),
                             command: p.label().to_string(),
+                            evidence,
                             state: p.agent.as_ref().map(|a| a.state),
                             last: false,
                             parent_last: false,
@@ -382,7 +395,7 @@ pub fn sessions(snap: &Snapshot, filter: &mut Filter, tree: &Tree, paths: &mut P
         }
         out.push(Row {
             target: Some(session),
-            kind: RowKind::Session { name: s.name.clone(), host: s.host.clone(), away: s.away, windows: s.windows.len(), current: s.id == tree.current },
+            kind: RowKind::Session { name: s.name.clone(), host: s.host.clone(), away: s.away, cached: s.cached, windows: s.windows.len(), current: s.id == tree.current },
             preview: s.active_window().and_then(|w| w.active_pane()).map(|p| p.id.clone()),
             score,
         });

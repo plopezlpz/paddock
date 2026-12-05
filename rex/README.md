@@ -27,6 +27,7 @@ local paddock = dofile("/Users/you/.config/rex/paddock.lua")
 paddock.setup{
   key = "cmd+shift+a",
   -- bin = "/path/to/paddock",   -- default: the one paddock init --rex ran
+  -- home_session = "work",      -- from a remote tab, open in this local session
   -- tab = "agents",              -- default: the tab it was last closed on
   -- bounds = { 0.1, 0.08, 0.8, 0.84 },
   -- colors = { accent = "#e0af68", working = "#7aa2f7" },
@@ -46,14 +47,47 @@ The keys are tmux's (see [Use](../README.md#use)): `ctrl-a` opens the
 selected row's menu, with everything you can do with it, and `Esc` clears
 the filter before it closes.
 
-An agent's title is its pane's label when it has one, else the title the
-agent sets for its terminal (Claude Code writes a short topic there).
+An agent's title is its pane's explicit label first, then the selected
+program-status record's `title`, then the terminal title (with spinner
+removed). A blocked child's task title and message thus describe the same
+wait. A working or blocked report with `progress` shows the percentage
+alongside its message; a later report without it clears the percentage.
+A pane without a program-status record is still listed in Sessions, but
+Paddock doesn't guess its state from its screen or title.
+
+Rex identifies the popup by `REX_BLOCK`. Paddock asks `rex whoami --json`
+for the session and tab containing that block, not the one the app has in
+focus. A bare `paddock` inside nested tmux still uses tmux.
 
 A tab without a name is named after its focused pane: an agent's title, else
 the program running there, as tmux names a window.
 
-To jump to a pane in another session, turn on **Remote Control** in Rex's
-Settings under Rex Server: paddock asks the app to show that session.
+To jump to another session with **Enter**, turn on **Remote Control** on the
+Mac running Rex: **Rex → Settings → General → Client Info**. This applies
+even to local sessions: paddock asks the app to show the selected session.
+Rex's own `Cmd+K` picker does not need that permission.
+
+## Always use the local picker
+
+By default a floating pane runs on the host of the Rex session you open it
+from. A remote host may not know your Mac or any of its other hosts.
+
+To keep **the same shortcut** from a remote tab, add `home_session = "work"`
+to `paddock.setup` on your Mac, substituting an existing, unambiguous local
+session label (or full session ID from `rex ls --json`). Run `rex config check`
+and `rex config reload`. Local tabs still open Paddock in place. From a remote
+tab, the action switches the invoking app to the home session and opens the
+picker there, using the Mac's binary, host list and cache. This **changes
+the visible session**; Esc leaves you at home, not back on the remote. It
+requires Remote Control. Missing or ambiguous home sessions, and a picker
+already open in the home tab, are reported rather than silently choosing
+another session or taking over another client's picker. No reverse host
+entry, remote install, or SSH copy is required.
+
+Alternatively, in **Rex → Settings → Interface → Quick Terminal**, set
+**Host → This Mac**. Summon the Quick Terminal and run `paddock` there (or
+use your Paddock key in that terminal). That is Rex's native local terminal,
+not a change to how the ordinary Paddock binding targets a tab.
 
 ## Remote hosts
 
@@ -61,7 +95,12 @@ Sessions on the other Rex servers your app connects to (`rex hosts`) are
 listed too, marked `@host` (their agents' cards too), with their paths shown
 as `host:/path`; typing the host's name filters to them. Each host has its own worker and listener
 (`rex -S host …`), so a slow or offline host never holds up the popup: its
-sessions and previews show the latest that arrived. A host that is away is
+sessions and previews show the latest that arrived. On reopening, an entry
+marked `· cached` is only a session name, not a live tab or agent. It can be
+searched but not opened or edited until a snapshot validates the host.
+Paddock stores only IDs and names for known hosts, in private files under
+`$XDG_CACHE_HOME/paddock/rex-hosts` (default `~/.cache`). Entries older than
+a day are ignored; no preview text, paths or agent messages are cached. A host that is away is
 tried again every 30 seconds while paddock is open, and shows up when it
 answers; one failed snapshot keeps its sessions, a second (after a restart)
 drops them. While a server fails, the status line says which and why. Edits on a host's sessions go to that host; moving tabs or panes
@@ -121,9 +160,14 @@ closed pane's lines go once its server has answered without it.
 own, for debugging (skip leaves out a block). `bash tests/rex-scripts.sh` runs the worker and the listener
 against a running Rex server, in a session of its own that it kills when
 done (`cargo test` covers what paddock makes of them, with a scripted `rex`).
+After `cargo build`, `bash tests/rex-popup.sh` checks that the bare binary
+opens in a block-only Rex environment and that a live status update changes
+the title and note on screen. It needs `jq`, `perl` and a running server.
 
 ## Not on Rex
 
-- Moving a tab or pane to another session: Rex moves them within a session,
-  and paddock offers only that (`⇧↓` stops at a session's last tab).
+- Paddock currently offers only within-session tab and pane moves (`⇧↓`
+  stops at the last tab). Newer Rex servers also support transferring a
+  whole tab between sessions; Paddock does not yet expose that operation.
+  See the [Rex capability map and work list](CAPABILITIES.md).
 - The status-bar dots: Rex shows agent state in its tabs and session picker.

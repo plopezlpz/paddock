@@ -15,6 +15,9 @@
 --            of the machine paddock runs on, which for a remote host's
 --            session is that host; missing there, paddock on its PATH runs
 --            instead
+--   home_session  When the shortcut is pressed on a remote host, open over
+--            this existing session on the config server instead (label or full
+--            ID). Local shortcuts still open over the current tab.
 --   tab      "sessions" or "agents"; nil opens on the tab paddock was last
 --            closed on
 --   bounds   { x, y, w, h } as fractions of the window (default: centred)
@@ -45,8 +48,7 @@ local function check(result, err)
 end
 
 -- The floating layer of WINDOW in SESSION that holds paddock, if any.
-local function find_layer(session, window)
-  local view = rex.session.view { session_id = session }
+local function find_layer(view, window)
   for _, w in ipairs(view and view.windows or {}) do
     if w.window_id == window then
       for _, layer in ipairs(w.layers or {}) do
@@ -71,8 +73,31 @@ local function command(bin, args)
   return run
 end
 
+-- In a remote key action the rex.session methods target the remote, while
+-- rex.exec runs on the server that loaded init.lua. Invoke the local action
+-- there, explicitly naming the session and the app that pressed the key.
+local function open_home(home, ctx, args)
+  if not ctx.client_id then error("open paddock from the Rex app to select its home session", 0) end
+  local function run(argv)
+    local r = check(rex.exec(argv, { timeout = 5 }))
+    if not r.ok then error("paddock home: " .. (r.stderr or "command failed"), 0) end
+    return r.stdout
+  end
+  local found = check(rex.json.decode(run({ "rex", "--autostart=false", "session", "inspect", "--json", "--", home })))
+  local id = found.session_id or error("paddock home: session has no ID", 0)
+  if find_layer(found, found.active_window_id) then error("paddock is already open in its home tab; close that picker first", 0) end
+  -- A queued action would run AFTER this action returns. Wait for the app's
+  -- permission and selection before opening anything in the home session.
+  run({ "rex", "--autostart=false", "-C", ctx.client_id, "do", "session.select", "session_id=" .. id })
+  local opts = check(rex.json.encode { show = true, client = ctx.client_id, tab = args.tab })
+  run({ "rex", "--autostart=false", "-C", ctx.client_id, "do", "-s", id, "paddock", "--args", opts })
+end
+
 local function open(opts, ctx, args)
   args = args or {}
+  if opts.home_session and ctx.server and ctx.server ~= "" then
+    return open_home(opts.home_session, ctx, args)
+  end
   local session = ctx.session_id
   local window
   if ctx.block_id then
@@ -84,8 +109,9 @@ local function open(opts, ctx, args)
     window = view and view.active_window_id
   end
   -- Open already: the key closes it.
-  local open_layer = window and find_layer(session, window)
+  local open_layer = window and find_layer(rex.session.view { session_id = session }, window)
   if open_layer then
+    if args.show then error("paddock is already open in its home tab; close that picker first", 0) end
     return check(rex.session.close_layer { session_id = session, layer_id = open_layer })
   end
   local argv = { "--rex", "--popup" }
@@ -126,7 +152,7 @@ function M.setup(opts)
     title = "paddock: Sessions and Agents",
     description = "Fuzzy-find sessions, tabs and panes, and jump to the agent that needs you.",
     keywords = "agents fuzzy finder switch jump",
-    args = { tab = "string?", client = "string?", focus = "boolean?" },
+    args = { tab = "string?", client = "string?", focus = "boolean?", show = "boolean?" },
     run = function(ctx, args) return open(opts, ctx, args) end,
   }
   if opts.key and rex.bind then

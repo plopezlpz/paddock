@@ -94,6 +94,8 @@ pub struct Session {
     pub host: String,
     /// Its server is failing: what shows of it is the last it said.
     pub away: bool,
+    /// A remote directory entry, not yet confirmed live (no tabs or panes).
+    pub cached: bool,
     pub windows: Vec<Window>,
 }
 

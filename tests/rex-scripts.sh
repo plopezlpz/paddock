@@ -48,7 +48,11 @@ SESSION=$(printf %s "$made" | id_of session)
 BLOCK=$(printf %s "$made" | id_of block)
 [ -n "$SESSION" ] && [ -n "$BLOCK" ] || { echo "FAIL no session or block in: $made"; exit 1; }
 # Its shell takes a moment to start: until then the pane has no program.
-running() { rex do -e "rex.session.attach { session_id = '$SESSION' } return rex.block.call('com.superlogical.terminal', 'process', { session_id = '$SESSION', block_id = '$BLOCK' })" 2>/dev/null | grep -Eq '"(argv0|name)"'; }
+running() {
+  rex do -e "local a = { session_id = '$SESSION', block_id = '$BLOCK' }; rex.session.attach { session_id = a.session_id }
+    local terminal = 'com.superlogical.terminal'; local fg = (rex.block.call(terminal, 'process', a) or {}).foreground
+    if fg and (fg.argv0 or fg.name) and (fg.cwd or (rex.block.call(terminal, 'pwd', a) or {}).pwd) then print('ready') end" 2>/dev/null | grep -qx ready
+}
 until_ running || echo "note: the session's shell did not start; the pane's program will be missing"
 
 # The worker, as src/backend/rex.rs starts it, answering a line a request.
@@ -114,7 +118,7 @@ check "listener: ends once nobody reads it" until_ gone
 # A sub-task that waits on the user (a subagent's permission prompt) under
 # a root that works on: the snapshot shows the wait, with its message.
 msg=$(printf 'Allow edit?' | base64)
-reporter="printf '\\033]7501;state=working:app=paddocktest\\033\\\\'; printf '\\033]7501;id=sub:state=blocked:kind=permission:msg=$msg\\033\\\\'; sleep 30"
+reporter="printf '\\033]7501;state=working:app=paddocktest\\033\\\\'; printf '\\033]7501;id=sub:state=blocked:kind=permission:title=UmV2aWV3IHRlc3Rz:progress=42:msg=$msg\\033\\\\'; sleep 30"
 rex send -s "$SESSION" -b "$BLOCK" "$reporter" >/dev/null 2>&1
 rex send-key -s "$SESSION" -b "$BLOCK" Enter >/dev/null 2>&1
 snap() { printf '{"op":"snapshot","skip":""}\n' | rex do "$TMP/worker.lua" 2>/dev/null | sed "s/.*\"id\":\"$BLOCK\"//; s/\"id\":\"block:.*//"; }
@@ -139,7 +143,9 @@ local function pane_of(s)
     for _, p in ipairs(w.panes) do if p.id == BLOCK then return p end end
   end
 end
-local function blocked(p) return p and p.status and p.status.state == "blocked" end
+local function blocked(p)
+  return p and p.status and p.status.state == "blocked" and p.status.title == "Review tests" and p.status.progress == 42
+end
 local p = pane_of(ours(snapshot("")))
 say("faults: the pane is read, blocked", blocked(p) and p.argv0 and p.unsure == nil)
 rex.block.call = function(c, m, a)
@@ -167,11 +173,42 @@ rex.session.new_layer = function() return nil, "no room" end
 local ok, err = pcall(actions.paddock.run, { session_id = SESSION }, {})
 rex.session.new_layer = new_layer
 say("action: a popup that cannot open says why", not ok and tostring(err):find("no room", 1, true) ~= nil)
+-- A key from the remote view must target the local session and invoking
+-- client, never a remote session with the same label. No real app switch.
+dofile(ROOT .. "/rex/paddock.lua").setup { home_session = "local work" }
+local calls = {}
+rex.exec = function(argv)
+  calls[#calls + 1] = argv
+  return { ok = true, stdout = '{"session_id":"session:home"}' }
+end
+local remote = { server = "devbox", session_id = "session:remote", client_id = "client:mac" }
+actions.paddock.run(remote, {tab = "agents"})
+local request = rex.json.decode(calls[3][#calls[3]])
+say("action: remote shortcut selects home before opening its picker", calls[1][#calls[1]] == "local work" and calls[2][6] == "session.select" and calls[2][7] == "session_id=session:home" and calls[3][4] == "client:mac" and calls[3][7] == "session:home" and request.show and request.tab == "agents")
+local count = 0
+rex.exec = function() count = count + 1; return { ok = false, stderr = "ambiguous session" } end
+ok, err = pcall(actions.paddock.run, remote, {})
+say("action: a missing or ambiguous home never switches the app", not ok and tostring(err):find("ambiguous session", 1, true) and count == 1)
+count = 0
+rex.exec = function()
+  count = count + 1
+  if count == 1 then return { ok = true, stdout = '{"session_id":"session:home"}' } end
+  return { ok = false, stderr = "Turn on Remote Control" }
+end
+ok, err = pcall(actions.paddock.run, remote, {})
+say("action: a denied home jump opens no layer", not ok and tostring(err):find("Remote Control", 1, true) and count == 2)
+count = 0
+rex.exec = function()
+  count = count + 1
+  return { ok = true, stdout = '{"session_id":"session:home","active_window_id":"w","windows":[{"window_id":"w","layers":[{"kind":"floating","blocks":[{"flavor":"com.superlogical.terminal.shell","label":"paddock"}],"layer_id":"l"}]}]}' }
+end
+ok, err = pcall(actions.paddock.run, remote, {})
+say("action: never take over another client's home picker", not ok and tostring(err):find("already open", 1, true) and count == 1)
 LUA
 } >"$TMP/faults.lua"
 rex do "$TMP/faults.lua" >"$TMP/faults.out" 2>&1
 cat "$TMP/faults.out"
-check "faults: all seven ran" [ "$(grep -c '^ok ' "$TMP/faults.out")" = 7 ]
+check "faults and actions: all eleven ran" [ "$(grep -c '^ok ' "$TMP/faults.out")" = 11 ]
 rex send-key -s "$SESSION" -b "$BLOCK" ctrl+c >/dev/null 2>&1
 
 # A record's owner is the process in front when it came (an agent stays the

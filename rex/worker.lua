@@ -88,13 +88,10 @@ end
 
 -- The other Rex servers the app connects to (`rex hosts`).
 function ops.hosts()
-  return rex.servers()
-end
-
--- The window holding BLOCK.
-function ops.where(req)
-  local d = check(rex.session.describe_block { session_id = on(PADDOCK_HERE), block_id = req.block })
-  return d.block and d.block.window_id or ""
+  local ids, hosts = {}, {}
+  for _, h in ipairs((rex.call("hosts.list") or {}).hosts or {}) do ids[h.label] = h.id end
+  for _, label in ipairs(rex.servers()) do hosts[#hosts + 1] = { label = label, id = ids[label] } end
+  return hosts
 end
 
 -- Result ID's text from byte OFFSET to its end. max_bytes counts the data
@@ -305,7 +302,7 @@ function ops.jump(req)
   if not ok and req.session ~= PADDOCK_HERE then
     err = tostring(err)
     if err:find("not accepting actions", 1, true) then
-      error("can't switch sessions: turn on Remote Control in Rex Settings > Rex Server", 0)
+      error("Session not switched. Enable Remote Control in Rex → Settings → General → Client Info, then press Enter to retry.\nCmd+K is Rex's own picker and doesn't need this permission.", 0)
     end
     error("can't switch sessions: " .. err:gsub("^[^:]*:%d+: ", ""), 0)
   end

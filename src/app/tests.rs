@@ -1938,7 +1938,7 @@ fn rex_app(tab: Tab) -> App {
         }),
     };
     let window = |id: &str, index: &str, name: &str, panes| Window { id: id.into(), index: index.into(), name: name.into(), active: index == "1", auto: false, panes };
-    let session = |id: &str, host: &str, windows| Session { id: id.into(), name: "api".into(), host: host.into(), away: false, windows };
+    let session = |id: &str, host: &str, windows| Session { id: id.into(), name: "api".into(), host: host.into(), away: false, cached: false, windows };
     let snap = Snapshot::new(vec![
         session("session:1", "", vec![
             window("window:1", "1", "edit", vec![pane("block:1", "1", "zsh", None), pane("block:2", "2", "claude", Some("fix login"))]),

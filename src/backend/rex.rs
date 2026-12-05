@@ -12,8 +12,8 @@
 //!
 //! The rex/paddock.lua action opens paddock in a floating pane, passing the
 //! app to switch (`--client`) and its options, and the version it was made
-//! for, which main.rs checks as it does tmux's. REX_SESSION and REX_BLOCK,
-//! which Rex sets in every terminal, say where paddock runs. Hidden agents
+//! for, which main.rs checks as it does tmux's. `rex whoami` resolves the
+//! terminal's REX_BLOCK to its current session and tab. Hidden agents
 //! and the last tab, which Rex has no place for, are kept in a state file.
 //!
 //! The other Rex servers the app connects to (`rex hosts`) are shown too,
@@ -23,6 +23,8 @@
 //! come in the background and the popup shows the latest it has, never
 //! waiting for them. An edit waits for its server, and for a snapshot after
 //! it: what the popup shows next has the change.
+
+mod cache;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -413,6 +415,8 @@ struct Latest {
     /// The last snapshot's sessions, kept through a failed one; None before
     /// the host first answers, and once it stops.
     sessions: Option<Value>,
+    /// Only IDs and labels from a previous popup, not validated on this run.
+    cached: bool,
     /// Snapshots kept so far: `sessions` changed when this did.
     taken: u64,
     refresh_queued: bool,
@@ -446,6 +450,8 @@ struct Latest {
 struct Host {
     /// Its `rex hosts` label; None: the server paddock runs on.
     label: Option<String>,
+    /// Whether the last snapshot fetched by the UI showed cached names.
+    shown_cached: bool,
     jobs: Sender<Job>,
     latest: Arc<Mutex<Latest>>,
 }
@@ -454,14 +460,14 @@ impl Host {
     /// Its thread, with a whole snapshot to take first, once its listener
     /// listens. WAKE wakes the popup's loop when a snapshot (Changed) or a
     /// capture (Captured) comes in.
-    fn start(spawn: Spawn, wake: Arc<dyn Fn(Msg) + Send + Sync>) -> Host {
+    fn start(spawn: Spawn, wake: Arc<dyn Fn(Msg) + Send + Sync>, directory: Option<cache::Directory>) -> Host {
         let (jobs, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(Latest::default()));
         let label = spawn.host.clone();
         queue_refresh(&jobs, &latest, Depth::Whole, Vec::new());
         let (queue, shared) = (jobs.clone(), Arc::clone(&latest));
-        thread::spawn(move || serve(&spawn, &queue, &rx, &shared, &*wake));
-        Host { label, jobs, latest }
+        thread::spawn(move || serve(&spawn, &queue, &rx, &shared, &*wake, directory));
+        Host { label, shown_cached: false, jobs, latest }
     }
 
     fn lock(&self) -> MutexGuard<'_, Latest> {
@@ -509,7 +515,11 @@ impl Host {
     /// taking a snapshot that reads many panes, which over a network can
     /// take a while. Said at once, not after the popup has hung on it.
     fn busy(&self) -> Result<(), String> {
-        match self.lock().reading {
+        let latest = self.lock();
+        if self.shown_cached || latest.cached {
+            return Err(format!("{}: cached session, waiting for a live snapshot", self.name()));
+        }
+        match latest.reading {
             Some(since) if since.elapsed() > Duration::from_secs(1) => Err(format!("{} is still reading its sessions: try again in a moment", self.name())),
             _ => Ok(()),
         }
@@ -573,9 +583,16 @@ fn queue_refresh(jobs: &Sender<Job>, latest: &Mutex<Latest>, depth: Depth, block
 
 /// A host's thread: its worker and listener, (re)started when they are
 /// down, do the JOBS (QUEUE sends them).
-fn serve(spawn: &Spawn, queue: &Sender<Job>, jobs: &Receiver<Job>, latest: &Arc<Mutex<Latest>>, wake: &(dyn Fn(Msg) + Send + Sync)) {
+fn serve(spawn: &Spawn, queue: &Sender<Job>, jobs: &Receiver<Job>, latest: &Arc<Mutex<Latest>>, wake: &(dyn Fn(Msg) + Send + Sync), mut directory: Option<cache::Directory>) {
+    if let Some(rows) = directory.as_mut().and_then(cache::Directory::read) {
+        let mut l = latest.lock().unwrap_or_else(|e| e.into_inner());
+        l.sessions = Some(rows);
+        l.cached = true;
+        drop(l);
+        wake(Msg::Changed);
+    }
     let now = Instant::now();
-    let mut s = Serving { spawn, queue, latest, wake, worker: None, retry: now, starts: 0, failed: None, rest: now, deferred: false, unheard: None, listeners: 0 };
+    let mut s = Serving { spawn, queue, latest, wake, directory, worker: None, retry: now, starts: 0, failed: None, rest: now, deferred: false, unheard: None, listeners: 0 };
     loop {
         s.revive();
         let hold = s.hold();
@@ -587,7 +604,12 @@ fn serve(spawn: &Spawn, queue: &Sender<Job>, jobs: &Receiver<Job>, latest: &Arc<
         match job {
             Job::Stop => return,
             // An earlier listener's (it said so, then ended) is not this one's.
-            Job::Listening(nth) if nth == s.listeners => s.unheard = None,
+            Job::Listening(nth) if nth == s.listeners => {
+                s.unheard = None;
+                // Usually the first snapshot is still queued. If it already
+                // ran on timeout, read again to cover the gap in events.
+                queue_refresh(s.queue, s.latest, Depth::Whole, Vec::new());
+            }
             // Its output ended, but it may not have exited yet: seen
             // running, it would be waited on with nothing due, so no
             // other starts until some request came. Reaped, it is down.
@@ -612,6 +634,7 @@ fn serve(spawn: &Spawn, queue: &Sender<Job>, jobs: &Receiver<Job>, latest: &Arc<
 
 /// What a host's thread keeps between jobs.
 struct Serving<'a> {
+    directory: Option<cache::Directory>,
     spawn: &'a Spawn,
     queue: &'a Sender<Job>,
     latest: &'a Arc<Mutex<Latest>>,
@@ -778,11 +801,14 @@ impl<'a> Serving<'a> {
             w.stale = sessions.is_err();
             w.read |= sessions.is_ok();
         }
+        if depth != Depth::Blocks && let (Some(cache), Ok(rows)) = (&mut self.directory, &sessions) {
+            cache.save(rows);
+        }
         let mut latest = self.lock();
         match sessions {
-            Ok(sessions) => (latest.sessions, latest.error, self.failed) = (Some(sessions), None, None),
+            Ok(sessions) => (latest.sessions, latest.error, self.failed, latest.cached) = (Some(sessions), None, None, false),
             Err(e) => {
-                if self.failed.is_some_and(|at| at < self.starts) {
+                if !latest.cached && self.failed.is_some_and(|at| at < self.starts) {
                     latest.sessions = None;
                 }
                 self.failed = self.failed.or(Some(self.starts));
@@ -846,6 +872,8 @@ struct RexSession {
     /// Its server is failing (paddock adds it).
     #[serde(skip)]
     away: bool,
+    #[serde(skip)]
+    cached: bool,
     #[serde(default, deserialize_with = "list")]
     windows: Vec<RexWindow>,
 }
@@ -888,8 +916,11 @@ struct RexPane {
 }
 
 /// A program status record (OSC 7501).
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct RexStatus {
+    #[serde(default)]
+    title: String,
+    progress: Option<i64>,
     #[serde(default)]
     state: String,
     #[serde(default)]
@@ -1026,7 +1057,13 @@ fn state(s: &RexStatus) -> (State, String) {
     };
     // A blocked program without a message still says what it waits for.
     let note = if msg.is_empty() && state == State::Asking { s.kind.trim() } else { msg };
-    (state, note.to_string())
+    let progress = s.progress.filter(|p| matches!(state, State::Working | State::Asking) && (0..=100).contains(p));
+    let note = match progress {
+        Some(p) if note.is_empty() => format!("{p}%"),
+        Some(p) => format!("{p}% · {note}"),
+        None => note.to_string(),
+    };
+    (state, note)
 }
 
 /// A working directory as a path: Rex's reported one (OSC 7) is a file URL.
@@ -1071,7 +1108,12 @@ impl RexPane {
             if state == State::Finished && saved.visited.get(&self.id).is_some_and(|(seen, _)| since.is_some_and(|s| s <= *seen)) {
                 state = State::Idle;
             }
-            let auto = model::title_of(&self.title, "");
+            // An OSC 7501 title labels the selected task (possibly a blocked
+            // child); unlike a terminal title its leading symbols are content.
+            let auto = match status.title.trim() {
+                "" => model::title_of(&self.title, ""),
+                task => task.to_string(),
+            };
             let label = given_label(&self.label);
             Agent {
                 state,
@@ -1110,6 +1152,7 @@ fn snapshot(sessions: Vec<RexSession>, saved: &Saved) -> Snapshot {
             name: s.name,
             host: s.host.clone().unwrap_or_default(),
             away: s.away,
+            cached: s.cached,
             windows: s
                 .windows
                 .into_iter()
@@ -1229,14 +1272,36 @@ fn text(answer: Value) -> String {
     answer.as_str().unwrap_or_default().to_string()
 }
 
+/// Resolve the inherited block, not the app's focused pane or a session
+/// inherited before the tab moved. Older Rex terminals may only name a session.
+fn location(block: &str, legacy_session: Option<String>, whoami: impl FnOnce() -> Result<Value, String>) -> Result<(String, String), String> {
+    if block.is_empty() {
+        return legacy_session.map(|s| (s, String::new())).ok_or_else(|| "run paddock --rex in a Rex terminal (no REX_BLOCK or REX_SESSION)".into());
+    }
+    let place = whoami()?;
+    if place["block_id"].as_str() == Some(block)
+        && let Some(session) = place["session_id"].as_str().filter(|s| !s.is_empty())
+        && let Some(window) = place["window_id"].as_str().filter(|w| !w.is_empty())
+    {
+        return Ok((session.into(), window.into()));
+    }
+    Err("rex whoami could not locate REX_BLOCK on this server".into())
+}
+
 pub fn connect(opts: Opts, events: impl Fn(u64, Msg) + Send + Sync + 'static) -> Result<(Rex, Start), String> {
     let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let here = get("REX_SESSION").ok_or("run paddock --rex in a Rex terminal (REX_SESSION is not set)")?;
     let me = get("REX_BLOCK").unwrap_or_default();
-    let wake: Arc<dyn Fn(Msg) + Send + Sync> = Arc::new(move |msg| events(0, msg));
     let program = PathBuf::from("rex");
+    let (here, window) = location(&me, get("REX_SESSION"), || {
+        let out = Command::new(&program).args(["whoami", "--json"]).output().map_err(|e| format!("cannot run rex whoami: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("rex whoami failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("rex whoami: unreadable location: {e}"))
+    })?;
+    let wake: Arc<dyn Fn(Msg) + Send + Sync> = Arc::new(move |msg| events(0, msg));
     let client = opts.client.as_deref().and_then(|c| resolve_client(&program, c));
-    let local = Host::start(Spawn { program: program.clone(), host: None, client: client.clone(), me: me.clone(), here: here.clone(), from: opts.from.clone(), retry: RETRY_HERE }, Arc::clone(&wake));
+    let local = Host::start(Spawn { program: program.clone(), host: None, client: client.clone(), me: me.clone(), here: here.clone(), from: opts.from.clone(), retry: RETRY_HERE }, Arc::clone(&wake), None);
     // The first answer says whether the server is there at all; the first
     // snapshot comes once the listener listens.
     let hosts = local.call(json!({ "op": "hosts" })).map(items)?;
@@ -1247,12 +1312,14 @@ pub fn connect(opts: Opts, events: impl Fn(u64, Msg) + Send + Sync + 'static) ->
     // The hosts start connecting (a far one takes a while) as the popup
     // waits for its own server's first snapshot.
     let mut all = Vec::with_capacity(hosts.len() + 1);
-    for host in hosts.iter().filter_map(Value::as_str) {
+    let cache_base = get("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| get("HOME").map(|h| PathBuf::from(h).join(".cache")));
+    for entry in &hosts {
+        let Some(host) = entry["label"].as_str() else { continue };
+        let directory = cache_base.as_deref().zip(entry["id"].as_str()).and_then(|(base, id)| cache::Directory::new(base, id));
         let spawn = Spawn { program: program.clone(), host: Some(host.into()), client: label.clone(), me: String::new(), here: String::new(), from: String::new(), retry: RETRY };
-        all.push(Host::start(spawn, Arc::clone(&wake)));
+        all.push(Host::start(spawn, Arc::clone(&wake), directory));
     }
     local.settle();
-    let window = if me.is_empty() { String::new() } else { local.call(json!({ "op": "where", "block": me })).map(text).unwrap_or_default() };
     all.insert(0, local);
     let state_path = Saved::path();
     let state = Saved::parse(&std::fs::read_to_string(&state_path).unwrap_or_default());
@@ -1330,7 +1397,7 @@ impl Rex {
     fn route(&self, op: &Op) -> Option<(usize, Value)> {
         let (id, mut request) = Rex::request(op)?;
         let i = match op {
-            Op::NewSession { .. } => self.hosts.iter().position(|h| h.label.as_ref().is_some_and(|l| id.starts_with(&format!("{l}:")))).unwrap_or(0),
+            Op::NewSession { .. } => self.hosts.iter().position(|h| h.label.as_deref() == Some(crate::rows::split_host(id).0)).unwrap_or(0),
             _ => self.at(id),
         };
         if let Some(label) = &self.hosts[i].label
@@ -1388,18 +1455,21 @@ impl Backend for Rex {
         self.live.clear();
         self.fronts.clear();
         self.answered.clear();
-        for (i, host) in self.hosts.iter().enumerate() {
+        for (i, host) in self.hosts.iter_mut().enumerate() {
             let latest = host.lock();
             // Failing, its sessions are the last it reported.
             let away = latest.error.is_some();
+            let cached = latest.cached;
             let reported = latest.sessions.as_ref().map(RexSessions::deserialize);
             drop(latest);
+            host.shown_cached = cached;
             // Sessions that can't be read are not sessions that have gone:
             // what is kept for them stays.
-            self.answered.push(matches!(reported, Some(Ok(_))));
+            self.answered.push(!cached && matches!(reported, Some(Ok(_))));
             let Some(Ok(RexSessions(reported))) = reported else { continue };
             for mut session in reported {
                 session.away = away;
+                session.cached = cached;
                 if host.label.is_some() {
                     self.routes.extend(session.ids().map(|id| (id.to_string(), i)));
                     session.host.clone_from(&host.label);
@@ -1562,6 +1632,18 @@ mod tests {
     }
 
     #[test]
+    fn locate_the_block_even_after_its_tab_moved() {
+        let found = || Ok(json!({"block_id":"b", "session_id":"new", "window_id":"w"}));
+        for legacy in [None, Some("old".into())] {
+            assert_eq!(location("b", legacy, found), Ok(("new".into(), "w".into())));
+        }
+        assert!(location("another", Some("old".into()), found).is_err());
+        assert!(location("b", None, || Ok(json!({"block_id":"b", "session_id":"new"}))).is_err());
+        assert_eq!(location("", Some("old".into()), || unreachable!()), Ok(("old".into(), String::new())));
+        assert!(location("", None, || unreachable!()).is_err());
+    }
+
+    #[test]
     fn answers_are_values_or_errors() {
         assert_eq!(answer(r#"{"ok":"block:1"}"#), Ok(json!("block:1")));
         assert_eq!(answer(r#"{"ok":[{"id":"s"}]}"#), Ok(json!([{ "id": "s" }])));
@@ -1650,7 +1732,7 @@ mod tests {
 
     #[test]
     fn statuses_map_to_states_and_notes() {
-        let s = |state: &str, kind: &str, msg: &str| RexStatus { state: state.into(), app: String::new(), effective_app: String::new(), kind: kind.into(), msg: msg.into(), updated_at: String::new(), owner: None };
+        let s = |state: &str, kind: &str, msg: &str| RexStatus { state: state.into(), kind: kind.into(), msg: msg.into(), ..Default::default() };
         assert_eq!(state(&s("working", "", "Reading files")), (State::Working, "Reading files".into()));
         assert_eq!(state(&s("blocked", "question", "Which branch?")), (State::Asking, "Which branch?".into()));
         assert_eq!(state(&s("blocked", "permission", "")), (State::Asking, "permission".into()));
@@ -1660,6 +1742,21 @@ mod tests {
         assert_eq!(state(&s("idle", "", "")), (State::Idle, String::new()));
         assert_eq!(state(&s("sleeping", "", "zzz")), (State::Idle, "zzz".into()), "one Rex adds later: idle");
         assert_eq!(state(&s("", "", "")), (State::Idle, String::new()));
+    }
+
+    #[test]
+    fn task_title_and_progress_follow_the_selected_record() {
+        let agent = |label: &str, status: &Value| serde_json::from_value::<RexPane>(json!({"id":"b", "title":"✳ Terminal topic", "label":label, "status":status})).unwrap().pane(1, None, &Saved::default()).agent.unwrap();
+        let report = json!({"state":"blocked", "title":"🔎 Review tests", "progress":0, "msg":"Allow edit?"});
+        let a = agent("shell", &report);
+        assert_eq!((a.title.as_str(), a.note.as_str()), ("🔎 Review tests", "0% · Allow edit?"));
+        let a = agent("My label", &report);
+        assert_eq!((a.title.as_str(), a.auto.as_str()), ("My label", "🔎 Review tests"));
+        let a = agent("shell", &json!({"state":"working", "progress":100}));
+        assert_eq!((a.title.as_str(), a.note.as_str()), ("Terminal topic", "100%"));
+        for status in [json!({"state":"working"}), json!({"state":"blocked","progress":101}), json!({"state":"done","progress":5})] {
+            assert!(agent("shell", &status).note.is_empty());
+        }
     }
 
     #[test]
@@ -1673,7 +1770,7 @@ mod tests {
             pid: None,
             cwd: String::new(),
             alone: false,
-            status: Some(RexStatus { state: "done".into(), app: "claude-code".into(), effective_app: String::new(), kind: String::new(), msg: String::new(), updated_at: String::new(), owner: None }),
+            status: Some(RexStatus { state: "done".into(), app: "claude-code".into(), ..Default::default() }),
         };
         let agent = pane.pane(1, None, &Saved::default()).agent.unwrap();
         assert!(agent.stale);
@@ -1682,7 +1779,7 @@ mod tests {
 
     #[test]
     fn no_program_in_front_makes_an_agent_stale() {
-        let blocked = || Some(RexStatus { state: "blocked".into(), app: "claude-code".into(), effective_app: String::new(), kind: "permission".into(), msg: String::new(), updated_at: String::new(), owner: None });
+        let blocked = || Some(RexStatus { state: "blocked".into(), app: "claude-code".into(), kind: "permission".into(), ..Default::default() });
         let pane = |alone| RexPane { id: "block:9".into(), active: false, label: String::new(), title: String::new(), argv0: String::new(), pid: None, cwd: String::new(), alone, status: blocked() };
         assert!(pane(true).pane(1, None, &Saved::default()).agent.unwrap().stale, "its record outlived it");
         assert!(!pane(false).pane(1, None, &Saved::default()).agent.unwrap().stale, "a worker that did not say: as before");
@@ -1702,7 +1799,7 @@ mod tests {
     fn another_program_in_front_makes_an_agent_stale() {
         let stale = |argv0: &str, pid: Option<u64>, owner: Option<u64>| {
             let name = if owner == Some(1) { "zsh" } else { "claude" };
-            let status = RexStatus { state: "done".into(), app: "claude-code".into(), effective_app: String::new(), kind: String::new(), msg: String::new(), updated_at: String::new(), owner: owner.map(|pid| RexOwner { pid: Some(pid), name: name.into() }) };
+            let status = RexStatus { state: "done".into(), app: "claude-code".into(), owner: owner.map(|pid| RexOwner { pid: Some(pid), name: name.into() }), ..Default::default() };
             let pane = RexPane { id: "block:9".into(), active: true, label: String::new(), title: String::new(), argv0: argv0.into(), pid, cwd: String::new(), alone: false, status: Some(status) };
             pane.pane(1, None, &Saved::default()).agent.unwrap().stale
         };
@@ -1778,6 +1875,32 @@ mod tests {
     }
 
     #[test]
+    fn cached_names_route_to_their_host_but_cannot_be_activated_or_edited() {
+        let hosts = [None, Some("build"), Some("build:2222")].map(|label| Host {
+            label: label.map(String::from), shown_cached: false, jobs: mpsc::channel().0, latest: Arc::new(Mutex::new(Latest::default())),
+        });
+        let mut rex = Rex { hosts: hosts.into(), routes: HashMap::new(), state: Saved::default(), state_path: PathBuf::new(), live: HashMap::new(), fronts: HashMap::new(), answered: Vec::new(), trouble: None, unsure: false };
+        let rows = json!([{"id":"session:1", "name":"api"}]);
+        rex.hosts[2].lock().sessions = Some(rows);
+        rex.hosts[2].lock().cached = true;
+        assert!(rex.fetch().unwrap().sessions[0].cached && !rex.answered[2]);
+        let target = Target::Session { session: "session:1".into() };
+        assert!(rex.activate(&target).unwrap_err().contains("cached session"));
+        assert!(rex.op(&Op::Kill(target.clone())).unwrap_err().contains("cached session"));
+        let (host, req) = rex.route(&Op::NewSession { name: "s".into(), dir: "build:2222:/src".into() }).unwrap();
+        assert_eq!((host, req["dir"].as_str()), (2, Some("/src")));
+        // The worker has answered, but the cached name is still on screen.
+        rex.hosts[2].lock().sessions = Some(json!([{"id":"session:1", "name":"renamed"}]));
+        rex.hosts[2].lock().cached = false;
+        assert!(rex.activate(&target).unwrap_err().contains("cached session"));
+        assert!(rex.op(&Op::Kill(target)).unwrap_err().contains("cached session"));
+        let snap = rex.fetch().unwrap();
+        assert!(!snap.sessions[0].cached && rex.answered[2]);
+        assert_eq!(snap.sessions[0].name, "renamed");
+        assert!(rex.hosts[2].busy().is_ok());
+    }
+
+    #[test]
     fn a_tab_or_session_jump_visits_the_pane_it_shows() {
         let fake = FakeRex::new(&[]);
         let host = fake.host(Duration::from_secs(1));
@@ -1809,7 +1932,7 @@ mod tests {
             pid: None,
             cwd: String::new(),
             alone: false,
-            status: Some(RexStatus { state: state.into(), app: "claude-code".into(), effective_app: String::new(), kind: String::new(), msg: "all done".into(), updated_at: "2026-11-04T10:00:00Z".into(), owner: None }),
+            status: Some(RexStatus { state: state.into(), app: "claude-code".into(), msg: "all done".into(), updated_at: "2026-11-04T10:00:00Z".into(), ..Default::default() }),
         };
         let done_at = epoch("2026-11-04T10:00:00Z").unwrap();
         let visited = |seen: u64| Saved { visited: BTreeMap::from([("block:1".to_string(), (seen, String::new()))]), ..Saved::default() };
@@ -1836,6 +1959,9 @@ mod tests {
 for last; do :; done
 if [ "$last" = --all ]; then
   echo listen >> "$D/log"
+  if [ -e "$D/late" ]; then
+    until [ -e "$D/allow-ready" ]; do sleep 0.01; done
+  fi
   [ -e "$D/deaf" ] || echo ready
   if [ -e "$D/listener-ends" ]; then
     rm "$D/listener-ends"
@@ -1883,7 +2009,7 @@ done
         /// paddock's own server, tried again RETRY after failing.
         fn host(&self, retry: Duration) -> Host {
             let spawn = Spawn { program: self.0.join("rex"), host: None, client: None, me: String::new(), here: String::new(), from: String::new(), retry };
-            Host::start(spawn, Arc::new(|_| {}))
+            Host::start(spawn, Arc::new(|_| {}), None)
         }
 
         fn log(&self) -> String {
@@ -2048,6 +2174,17 @@ done
         // first, on a busy machine.
         assert!(first.elapsed() >= UNSURE / 2, "not at once: {:?}", first.elapsed());
         assert_eq!(fake.requests()[1], json!({ "op": "snapshot", "skip": "", "blocks": ["block:7"], "layout": false }));
+    }
+
+    #[test]
+    fn a_late_ready_reads_changes_missed_after_the_initial_timeout() {
+        let fake = FakeRex::new(&["late"]);
+        let host = fake.host(Duration::from_millis(80));
+        until("snapshot before the listener is ready", || host.lock().taken == 1);
+        std::fs::write(fake.0.join("edited"), "").unwrap();
+        std::fs::write(fake.0.join("allow-ready"), "").unwrap();
+        until("caught up without a further event", || host.lock().sessions == Some(json!([{"id":"edited"}])));
+        assert_eq!(fake.requests()[1], json!({"op":"snapshot", "skip":""}));
     }
 
     #[test]
