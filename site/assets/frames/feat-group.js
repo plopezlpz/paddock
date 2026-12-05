@@ -1,7 +1,7 @@
 window.PADDOCK_FRAMES = window.PADDOCK_FRAMES || {};
 window.PADDOCK_FRAMES["feat-group"] = {
 v: 1, name: "feat-group", cols: 132, rows: 36,
-source: {"paddock":"0.10.3","commit":"e1c0dec-dirty","sha256":"e9f62d74415d7dae0e465dc3782ed2dead40a6cdc969e3aa08c8ba03c0710911","tmux":"3.8","recorded":"2026-11-17","conf":"gruber.conf","cols":132,"rows":36},
+source: {"paddock":"0.12.0","commit":"5be4fd0","sha256":"dabf7d7e7b502a0048637c1179b65fb29939a0e511da49aac499c35ef80822b7","tmux":"3.8","recorded":"2026-12-05","conf":"gruber.conf","cols":132,"rows":36},
 styles: [
 {},
 {"b":1},
