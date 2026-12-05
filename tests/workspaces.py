@@ -214,28 +214,35 @@ exec {shlex.quote(real_tmux)} -f {shlex.quote(str(config))} "$@"
         start = time.monotonic(); run(binary, 'autosave', env=env3)
         assert time.monotonic() - start < 2 and job.poll() is None
         t3('kill-server'); job.wait(timeout=5); gone.rmdir()
+        # Only the restarted autosaver can write the next save log. It saves
+        # after its restore subprocess has exited, including on restore failure.
+        save_log = auto.parent.parent / 'auto-as.save.log'
+        save_log.unlink()
         # The new server's sessions, as a terminal would start them: alpha,
         # a shell just started, is replaced; gamma, in use, is kept; plain
         # (a single pane when saved) is kept, the saved one skipped.
         t3('new-session', '-ds', 'alpha', '/bin/sh')
         # Attached, as a terminal is: the client moves to the restored alpha.
         master, slave = pty.openpty()
+        # openpty() starts at 0x0, unlike a terminal displaying a session.
+        subprocess.run(['stty', 'rows', '24', 'cols', '80'], stdin=slave, check=True)
         client = subprocess.Popen([wrapper, '-S', sock3, 'attach', '-t', 'alpha'], env=dict(env3, TERM='xterm', TMUX=''), stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         os.close(slave)
         until(lambda: t3('list-clients', '-F', '#S') == 'alpha', 'client should attach')
+        until(lambda: t3('display', '-pt', 'alpha:', '#{pane_current_command}') in ('sh', 'bash', 'dash'), 'alpha should be running its shell')
         t3('new-session', '-ds', 'gamma'); t3('split-window', '-d', '-t', 'gamma:')
         t3('new-session', '-ds', 'plain', '-n', 'mine')
         t3('set', '-g', '@paddock-autosave', '1s')
         job = subprocess.Popen([binary, 'autosave'], env=env3)
-        until(lambda: 'gamma-restored' in t3('list-sessions', '-F', '#S').split(), 'autosave should restore', tries=300)
+        until(lambda: save_log.exists() and 'saved auto-as (' in save_log.read_text(), 'autosave should finish restore and save again', tries=300)
+        log = auto.parent.parent / 'auto-as.restore.log'
+        text = log.read_text()
         windows = dict(line.split(':', 1) for line in t3('list-windows', '-a', '-F', '#S:#W').split())
-        assert windows.pop('gamma') != 'gamma-saved' and windows == {'alpha': 'alpha-saved', 'gamma-restored': 'gamma-saved', 'plain': 'mine'}, windows
+        assert windows.pop('gamma') != 'gamma-saved' and windows == {'alpha': 'alpha-saved', 'gamma-restored': 'gamma-saved', 'plain': 'mine'}, (windows, text)
         assert t3('list-clients', '-F', '#S:#W') == 'alpha:alpha-saved'
         client.kill(); client.wait(); os.close(master)
         assert (auto.parent / 'auto-as.previous.json').exists() and not (auto.parent / 'auto-as.unrestored.json').exists()
-        log = auto.parent.parent / 'auto-as.restore.log'
         # Its output and errors, in order, in one log.
-        text = log.read_text()
         assert text.index('missing directory') < text.index('restored gamma as gamma-restored'), text
         assert log.stat().st_mode & 0o777 == 0o600
         t3('set', '-g', '@paddock-autosave', 'off'); job.wait(timeout=5)
